@@ -11,7 +11,7 @@
   <!-- FontAwesome Icons -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   <!-- CSS Styles -->
-  <link rel="stylesheet" href="./orientation-style.css?v=2.4">
+  <link rel="stylesheet" href="./orientation-style.css?v=2.6">
 </head>
 <body>
   <div class="background-decor">
@@ -223,24 +223,26 @@
 
         <!-- Quiz Footer Controls -->
         <div class="quiz-footer-controls">
-          <button id="btn-prev-q" class="btn btn-outline">
-            <i class="fa-solid fa-chevron-left"></i> ข้อก่อนหน้า
-          </button>
+          <div class="quiz-nav-row">
+            <button id="btn-prev-q" class="btn btn-outline">
+              <i class="fa-solid fa-chevron-left"></i> ข้อก่อนหน้า
+            </button>
 
-          <button type="button" id="btn-footer-next-skipped" class="btn btn-outline btn-sm">
+            <span class="question-summary-badge" id="answered-count-badge">
+              ตอบแล้ว 0/25 ข้อ
+            </span>
+
+            <button id="btn-next-q" class="btn btn-primary">
+              ข้อถัดไป <i class="fa-solid fa-chevron-right"></i>
+            </button>
+
+            <button id="btn-submit-exam" class="btn btn-success hidden">
+              <i class="fa-solid fa-paper-plane"></i> ตรวจและส่งข้อสอบ
+            </button>
+          </div>
+
+          <button type="button" id="btn-footer-next-skipped" class="btn btn-outline btn-sm btn-footer-skip">
             <i class="fa-solid fa-arrow-rotate-right text-warning"></i> วนไปข้อที่ข้าม (<span id="footer-skipped-count">25</span>)
-          </button>
-
-          <span class="question-summary-badge" id="answered-count-badge">
-            ตอบแล้ว 0/25 ข้อ
-          </span>
-
-          <button id="btn-next-q" class="btn btn-primary">
-            ข้อถัดไป <i class="fa-solid fa-chevron-right"></i>
-          </button>
-
-          <button id="btn-submit-exam" class="btn btn-success hidden">
-            <i class="fa-solid fa-paper-plane"></i> ตรวจและส่งข้อสอบ
           </button>
         </div>
       </section>
@@ -380,8 +382,12 @@
             <label class="live-poll-toggle" title="เปิด/ปิดการตรวจจับสดอัตโนมัติ (Live Polling อัปเดตทุก 5 วินาที)">
               <input type="checkbox" id="toggle-live-polling" checked>
               <span class="live-dot pulse"></span>
-              <span>Live (รีเฟรชทุก 5 วิ)</span>
+              <span>Live (<span id="poll-countdown-num">5</span>วิ)</span>
             </label>
+
+            <button type="button" id="btn-quick-sync-live" class="btn btn-outline btn-sm" title="ดึงข้อมูลสดล่าสุดจาก Google Sheet ทันทีโดยไม่ต้องรอ" style="font-weight:600; color:#0284c7; border-color:#bae6fd; background:#f0f9ff;">
+              <i class="fa-solid fa-arrows-rotate"></i> รีเฟรชทันที
+            </button>
 
             <select id="dash-filter-status">
               <option value="ALL">สถานะทั้งหมด (ทุกสถานะ)</option>
@@ -551,7 +557,7 @@
   </div>
 
   <!-- Scripts -->
-  <script src="./orientation-quiz.js?v=2.4"></script>
-  <script src="./orientation-app.js?v=2.4"></script>
+  <script src="./orientation-quiz.js?v=2.6"></script>
+  <script src="./orientation-app.js?v=2.6"></script>
 </body>
 </html>
