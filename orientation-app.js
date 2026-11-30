@@ -108,6 +108,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnViewSummary = document.getElementById('btn-view-summary');
   const btnViewSocrative = document.getElementById('btn-view-socrative');
   const toggleLivePolling = document.getElementById('toggle-live-polling');
+  const btnQuickSyncLive = document.getElementById('btn-quick-sync-live');
 
   // Modal Employee Detail Elements (Socrative Individual View)
   const modalEmployeeDetail = document.getElementById('modal-employee-detail');
@@ -167,6 +168,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let livePollInterval = null;
   let isFetchingLive = false;
+  let pollCountdown = 5;
   // ⚡ ตัวป้องกัน Race Condition ของการกดรีเซ็ต (กักกันไม่ให้ข้อมูลเก่าที่ Google Sheet ยังลบไม่เสร็จเด้งกลับมา)
   window.__recentlyResetEmpIds = new Set();
   window.__resetAllActive = false;
@@ -176,22 +178,34 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function initLivePolling() {
     if (livePollInterval) clearInterval(livePollInterval);
+    pollCountdown = 5;
 
-    // 1. Cloud Polling ตรวจสอบข้อมูลจาก Google Sheet อัตโนมัติทุก 5 วินาที (ตามที่ผู้ใช้กำหนดเพื่อความเสถียรและแม่นยำ)
+    // 1. Cloud Polling ตรวจสอบข้อมูลจาก Google Sheet อัตโนมัติทุก 5 วินาที พร้อมแสดงเลขนับถอยหลังสด
     livePollInterval = setInterval(async () => {
       if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
         if (!toggleLivePolling || toggleLivePolling.checked) {
-          if (!isFetchingLive) {
-            isFetchingLive = true;
-            try {
-              await fetchDataFromGoogleSheet(true);
-            } finally {
-              isFetchingLive = false;
+          pollCountdown--;
+          const countdownEl = document.getElementById('poll-countdown-num');
+          if (countdownEl && pollCountdown > 0) {
+            countdownEl.textContent = pollCountdown;
+          }
+
+          if (pollCountdown <= 0) {
+            pollCountdown = 5;
+            if (countdownEl) countdownEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+            if (!isFetchingLive) {
+              isFetchingLive = true;
+              try {
+                await fetchDataFromGoogleSheet(true);
+              } finally {
+                isFetchingLive = false;
+                if (countdownEl) countdownEl.textContent = '5';
+              }
             }
           }
         }
       }
-    }, 5000);
+    }, 1000);
 
     // รีเฟรชทันทีเมื่อแอดมินสลับกลับมาที่หน้าต่าง/แท็บแดชบอร์ด
     window.addEventListener('focus', () => {
@@ -303,6 +317,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (orientationQuizEngine.currentQuestionIndex > 0) {
         orientationQuizEngine.currentQuestionIndex--;
         renderCurrentQuestion();
+        triggerLiveProgressSync();
       }
     });
 
@@ -310,6 +325,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (orientationQuizEngine.currentQuestionIndex < orientationQuizEngine.activeExamQuestions.length - 1) {
         orientationQuizEngine.currentQuestionIndex++;
         renderCurrentQuestion();
+        triggerLiveProgressSync();
       }
     });
 
@@ -407,11 +423,34 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Dashboard Controls
     btnRefreshDashboard.addEventListener('click', async () => {
+      btnRefreshDashboard.disabled = true;
       btnRefreshDashboard.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> กำลังโหลด...`;
-      await fetchDataFromGoogleSheet();
+      await fetchDataFromGoogleSheet(false);
       renderDashboard();
+      btnRefreshDashboard.disabled = false;
       btnRefreshDashboard.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> รีเฟรชข้อมูล`;
+      pollCountdown = 5;
+      const countdownEl = document.getElementById('poll-countdown-num');
+      if (countdownEl) countdownEl.textContent = '5';
     });
+
+    if (btnQuickSyncLive) {
+      btnQuickSyncLive.addEventListener('click', async () => {
+        const origText = btnQuickSyncLive.innerHTML;
+        btnQuickSyncLive.disabled = true;
+        btnQuickSyncLive.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> กำลังดึงข้อมูลสด...`;
+        await fetchDataFromGoogleSheet(false);
+        renderDashboard();
+        btnQuickSyncLive.disabled = false;
+        btnQuickSyncLive.innerHTML = `<i class="fa-solid fa-check text-success"></i> อัปเดตแล้ว!`;
+        setTimeout(() => {
+          btnQuickSyncLive.innerHTML = origText;
+        }, 1500);
+        pollCountdown = 5;
+        const countdownEl = document.getElementById('poll-countdown-num');
+        if (countdownEl) countdownEl.textContent = '5';
+      });
+    }
 
     dashSearchInput.addEventListener('input', renderDashboard);
     dashFilterStatus.addEventListener('change', renderDashboard);
@@ -696,6 +735,7 @@ document.addEventListener('DOMContentLoaded', () => {
       btn.addEventListener('click', () => {
         orientationQuizEngine.currentQuestionIndex = idx;
         renderCurrentQuestion();
+        triggerLiveProgressSync();
       });
       matrixButtonsContainer.appendChild(btn);
     });
@@ -706,6 +746,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (nextIdx !== -1) {
       orientationQuizEngine.currentQuestionIndex = nextIdx;
       renderCurrentQuestion();
+      triggerLiveProgressSync();
     } else {
       alert("ยินดีด้วย! คุณตอบครบทั้ง 25 ข้อแล้วค่ะ สามารถกดส่งข้อสอบได้ทันที");
     }
@@ -985,24 +1026,46 @@ document.addEventListener('DOMContentLoaded', () => {
     liveSyncTimeout = setTimeout(() => sendLiveProgressSync(liveData), 150);
   }
 
+  let isLiveSyncInProgress = false;
+  let pendingLiveSyncData = null;
+
   async function sendLiveProgressSync(liveData) {
     if (!googleScriptUrl || !liveData) return;
 
+    // ⚡ ระบบคิวอัจฉริยะ (Sequential Live Sync Queue)
+    // หากมีคำขอส่งก่อนหน้ากำลังทำงานอยู่ ให้เก็บ liveData ล่าสุดไว้ใน pendingLiveSyncData
+    // เพื่อส่งทันทีหลังจากคำขอก่อนหน้าเสร็จสิ้น ป้องกันการส่งชนกัน และรับประกันว่าข้อล่าสุดจะถูกส่งเสมอ 100%
+    if (isLiveSyncInProgress) {
+      pendingLiveSyncData = liveData;
+      return;
+    }
+
+    isLiveSyncInProgress = true;
     const payload = {
       action: 'syncLiveProgress',
       ...liveData
     };
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 7000);
+
     try {
-      fetch(googleScriptUrl, {
+      await fetch(googleScriptUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      }).catch(err => {
-        // Non-blocking background catch
+        body: JSON.stringify(payload),
+        signal: controller.signal
       });
-    } catch (e) {
-      // Non-blocking
+    } catch (err) {
+      console.warn('Live sync warning:', err);
+    } finally {
+      clearTimeout(timeoutId);
+      isLiveSyncInProgress = false;
+      if (pendingLiveSyncData) {
+        const nextData = pendingLiveSyncData;
+        pendingLiveSyncData = null;
+        sendLiveProgressSync(nextData);
+      }
     }
   }
 
