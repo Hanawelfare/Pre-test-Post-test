@@ -1033,17 +1033,55 @@ body {
 
 /* Quiz Controls */
 .quiz-footer-controls {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 1rem;
-  margin-top: 1.5rem;
-  padding-top: 1.25rem;
-  border-top: 1.5px solid #f1f5f9;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 0.85rem !important;
+  margin-top: 1.5rem !important;
+  padding-top: 1.25rem !important;
+  border-top: 1.5px solid #f1f5f9 !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
 }
 
-.quiz-footer-controls .btn {
-  white-space: nowrap;
+.quiz-nav-row {
+  display: flex !important;
+  justify-content: space-between !important;
+  align-items: center !important;
+  gap: 0.5rem !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+.quiz-nav-row .btn {
+  white-space: nowrap !important;
+  flex: 0 0 auto !important;
+}
+
+.quiz-nav-row .question-summary-badge {
+  flex: 1 1 auto !important;
+  text-align: center !important;
+  white-space: nowrap !important;
+  font-size: 0.92rem !important;
+}
+
+.btn-footer-skip {
+  display: flex !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+  justify-content: center !important;
+  align-items: center !important;
+  padding: 0.65rem 1rem !important;
+  font-size: 0.95rem !important;
+  white-space: nowrap !important;
+  border-color: #fde68a !important;
+  background: #fffbeb !important;
+  color: #b45309 !important;
+  border-radius: var(--radius-md) !important;
+}
+
+.btn-footer-skip:hover {
+  background: #fef3c7 !important;
+  border-color: #f59e0b !important;
 }
 
 .question-summary-badge {
@@ -2069,64 +2107,49 @@ body {
     font-size: 1.1rem;
   }
 
-  /* Quiz Footer Navigation Controls on Mobile (Clean 2-Row Grid, No Squeezing) */
+  /* Quiz Footer Navigation Controls on Mobile (Clean 2-Row Layout, No Squeezing) */
   .quiz-footer-controls {
-    display: grid !important;
-    grid-template-columns: 1fr 1fr !important;
-    gap: 0.85rem 0.65rem !important;
-    align-items: center !important;
-    margin-top: 1.5rem !important;
-    padding-top: 1.15rem !important;
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 0.75rem !important;
+    margin-top: 1.25rem !important;
+    padding-top: 1rem !important;
     border-top: 1.5px solid #e2e8f0 !important;
   }
 
-  /* Row 1: Summary Badge (Left) & Skip Shortcut Button (Right) */
-  .quiz-footer-controls #answered-count-badge {
-    grid-column: 1 / 2;
-    grid-row: 1;
-    font-size: 0.9rem;
-    font-weight: 700;
-    color: var(--primary);
-    white-space: nowrap;
-    text-align: left;
-    margin: 0;
-  }
-
-  .quiz-footer-controls #btn-footer-next-skipped {
-    grid-column: 2 / 3;
-    grid-row: 1;
-    justify-self: end;
-    white-space: nowrap;
-    font-size: 0.82rem;
-    padding: 0.45rem 0.75rem;
-    border-radius: var(--radius-sm);
-    min-height: 38px;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-  }
-
-  /* Row 2: Nav Buttons (50% each on row 2, large tap target, nowrap) */
-  .quiz-footer-controls #btn-prev-q {
-    grid-column: 1 / 2;
-    grid-row: 2;
+  .quiz-nav-row {
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    gap: 0.5rem !important;
     width: 100% !important;
-    min-height: 48px !important;
-    font-size: 0.95rem !important;
+  }
+
+  .quiz-nav-row #btn-prev-q,
+  .quiz-nav-row #btn-next-q,
+  .quiz-nav-row #btn-submit-exam {
+    min-height: 46px !important;
+    font-size: 0.92rem !important;
+    padding: 0.5rem 0.85rem !important;
     white-space: nowrap !important;
-    justify-content: center !important;
     border-radius: var(--radius-md) !important;
   }
 
-  .quiz-footer-controls #btn-next-q,
-  .quiz-footer-controls #btn-submit-exam {
-    grid-column: 2 / 3;
-    grid-row: 2;
-    width: 100% !important;
-    min-height: 48px !important;
-    font-size: 0.95rem !important;
+  .quiz-nav-row #answered-count-badge {
+    font-size: 0.88rem !important;
+    font-weight: 700 !important;
+    color: var(--primary) !important;
     white-space: nowrap !important;
+    text-align: center !important;
+  }
+
+  .btn-footer-skip {
+    width: 100% !important;
+    min-height: 44px !important;
     justify-content: center !important;
+    font-size: 0.92rem !important;
+    white-space: nowrap !important;
+    box-sizing: border-box !important;
     border-radius: var(--radius-md) !important;
   }
 
