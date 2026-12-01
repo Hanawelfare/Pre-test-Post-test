@@ -142,9 +142,6 @@ document.addEventListener('DOMContentLoaded', () => {
   let isAdminLoggedIn = false;
   let googleScriptUrl = localStorage.getItem('orientation_test_gs_url') || DEFAULT_GS_URL;
 
-  // Initialize System
-  init();
-
   function init() {
     bindEvents();
     loadCustomQuestionsFromStorage();
@@ -168,7 +165,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let livePollInterval = null;
   let isFetchingLive = false;
+  let inFlightFetchPromise = null;
   let pollCountdown = 5;
+  let lastSheetSyncAt = 0;
+  let activeDetailEmpId = null;
+  const POLL_INTERVAL_SECONDS = 5;
+  const PENDING_SUBS_KEY = 'orientation_pending_submissions';
+  const PENDING_SUB_TTL_MS = 90000;
+
   // ⚡ ตัวป้องกัน Race Condition ของการกดรีเซ็ต (กักกันไม่ให้ข้อมูลเก่าที่ Google Sheet ยังลบไม่เสร็จเด้งกลับมา)
   window.__recentlyResetEmpIds = new Set();
   window.__resetAllActive = false;
@@ -176,48 +180,138 @@ document.addEventListener('DOMContentLoaded', () => {
   // ⚡ BroadcastChannel เชื่อมโยงข้ามแท็บ/หน้าต่างแบบเรียลไทม์ทันที 0ms (ไม่ต้องรอ Polling)
   const syncChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('orientation_sync_channel') : null;
 
+  function isGasHost() {
+    return typeof google !== 'undefined' && google.script && google.script.run;
+  }
+
+  function updateSyncStatusBadge(ok = true) {
+    const el = document.getElementById('dash-last-sync-time');
+    if (!el) return;
+    if (ok) {
+      el.textContent = `• อัปเดต ${new Date().toLocaleTimeString('th-TH')}`;
+      el.style.color = '#0369a1';
+    } else {
+      el.textContent = `• กำลังลองเชื่อมต่อใหม่...`;
+      el.style.color = '#d97706';
+    }
+  }
+
+  function resetPollCountdownUI() {
+    pollCountdown = POLL_INTERVAL_SECONDS;
+    const countdownEl = document.getElementById('poll-countdown-num');
+    if (countdownEl && !isFetchingLive) {
+      countdownEl.textContent = String(POLL_INTERVAL_SECONDS);
+    }
+  }
+
+  async function triggerImmediateDashboardSync(silent = true) {
+    if (!isAdminLoggedIn || screenDashboard.classList.contains('hidden')) return;
+    pollCountdown = POLL_INTERVAL_SECONDS;
+    const countdownEl = document.getElementById('poll-countdown-num');
+    if (countdownEl) countdownEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+    isFetchingLive = true;
+    try {
+      await fetchDataFromGoogleSheet(silent);
+    } finally {
+      isFetchingLive = false;
+      pollCountdown = POLL_INTERVAL_SECONDS;
+      if (countdownEl) countdownEl.textContent = String(POLL_INTERVAL_SECONDS);
+    }
+  }
+
+  function savePendingSubmissionLocally(submissionRecord) {
+    if (!submissionRecord || !submissionRecord.empId) return;
+    try {
+      const now = Date.now();
+      const raw = localStorage.getItem(PENDING_SUBS_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      const filtered = Array.isArray(list) ? list.filter(item => item && (now - (item.savedAt || 0) < PENDING_SUB_TTL_MS)) : [];
+      filtered.push({ savedAt: now, record: submissionRecord });
+      localStorage.setItem(PENDING_SUBS_KEY, JSON.stringify(filtered));
+      localStorage.setItem('orientation_live_ping', String(now));
+    } catch (e) {}
+  }
+
+  function getPendingSubmissionsLocally() {
+    try {
+      const now = Date.now();
+      const raw = localStorage.getItem(PENDING_SUBS_KEY);
+      if (!raw) return [];
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) return [];
+      const active = list.filter(item => item && item.record && (now - (item.savedAt || 0) < PENDING_SUB_TTL_MS));
+      if (active.length !== list.length) {
+        localStorage.setItem(PENDING_SUBS_KEY, JSON.stringify(active));
+      }
+      return active.map(item => item.record);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function applyLocalSubmissionUpdate(submissionRecord) {
+    if (!submissionRecord || !submissionRecord.empId) return;
+    const cleanId = orientationQuizEngine.cleanEmpId(submissionRecord.empId);
+    clearLiveSessionLocally(submissionRecord.empId);
+    orientationQuizEngine.clearEmployeeLiveProgress(submissionRecord.empId);
+
+    const existingSubs = orientationQuizEngine.submissionsLog.filter(s => orientationQuizEngine.cleanEmpId(s.empId) === cleanId);
+    const alreadyExists = existingSubs.some(s =>
+      String(s.attemptNumber || '') === String(submissionRecord.attemptNumber || '') &&
+      String(s.score) === String(submissionRecord.score)
+    );
+    if (!alreadyExists) {
+      orientationQuizEngine.submissionsLog.unshift(submissionRecord);
+    }
+  }
+
   function initLivePolling() {
     if (livePollInterval) clearInterval(livePollInterval);
-    pollCountdown = 5;
+    pollCountdown = POLL_INTERVAL_SECONDS;
 
-    // 1. Cloud Polling ตรวจสอบข้อมูลจาก Google Sheet อัตโนมัติทุก 5 วินาที พร้อมแสดงเลขนับถอยหลังสด
+    // 1. Cloud Polling ตรวจสอบข้อมูลจาก Google Sheet อัตโนมัติทุก 5 วินาที (ไม่นับถอยหลังทับระหว่างกำลังโหลด)
     livePollInterval = setInterval(async () => {
-      if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
-        if (!toggleLivePolling || toggleLivePolling.checked) {
-          pollCountdown--;
-          const countdownEl = document.getElementById('poll-countdown-num');
-          if (countdownEl && pollCountdown > 0) {
-            countdownEl.textContent = pollCountdown;
-          }
+      if (!isAdminLoggedIn || screenDashboard.classList.contains('hidden')) return;
+      if (toggleLivePolling && !toggleLivePolling.checked) return;
+      if (isFetchingLive) return;
 
-          if (pollCountdown <= 0) {
-            pollCountdown = 5;
-            if (countdownEl) countdownEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
-            if (!isFetchingLive) {
-              isFetchingLive = true;
-              try {
-                await fetchDataFromGoogleSheet(true);
-              } finally {
-                isFetchingLive = false;
-                if (countdownEl) countdownEl.textContent = '5';
-              }
-            }
-          }
-        }
+      pollCountdown--;
+      const countdownEl = document.getElementById('poll-countdown-num');
+      if (countdownEl && pollCountdown > 0) {
+        countdownEl.textContent = String(pollCountdown);
+      }
+
+      if (pollCountdown <= 0) {
+        await triggerImmediateDashboardSync(true);
       }
     }, 1000);
+
+    // รีเฟรชทันทีเมื่อแอดมินเปิด/ปิดสวิตช์ Live
+    if (toggleLivePolling) {
+      toggleLivePolling.addEventListener('change', () => {
+        if (toggleLivePolling.checked) {
+          triggerImmediateDashboardSync(true);
+        }
+      });
+    }
 
     // รีเฟรชทันทีเมื่อแอดมินสลับกลับมาที่หน้าต่าง/แท็บแดชบอร์ด
     window.addEventListener('focus', () => {
       if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
-        fetchDataFromGoogleSheet(true);
+        triggerImmediateDashboardSync(true);
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
+        triggerImmediateDashboardSync(true);
       }
     });
 
     // 2. รับสัญญาณสดทันที 0ms ผ่าน BroadcastChannel (เมื่อเปิดข้อสอบและแดชบอร์ดคนละแท็บ)
     if (syncChannel) {
       syncChannel.onmessage = (event) => {
-        if (event.data && event.data.type === 'LIVE_UPDATE' && event.data.liveData) {
+        if (!event.data) return;
+        if (event.data.type === 'LIVE_UPDATE' && event.data.liveData) {
           saveLiveSessionLocally(event.data.empId, event.data.liveData);
           const cleanTarget = orientationQuizEngine.cleanEmpId(event.data.empId);
           const existingIdx = orientationQuizEngine.liveProgressLog.findIndex(l => orientationQuizEngine.cleanEmpId(l.empId) === cleanTarget);
@@ -229,7 +323,17 @@ document.addEventListener('DOMContentLoaded', () => {
           if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
             renderDashboard();
           }
-        } else if (event.data && event.data.type === 'RESET_LIVE') {
+        } else if (event.data.type === 'SUBMISSION_COMPLETE' && event.data.submissionRecord) {
+          applyLocalSubmissionUpdate(event.data.submissionRecord);
+          if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
+            renderDashboard();
+            setTimeout(() => triggerImmediateDashboardSync(true), 1200);
+          }
+        } else if (event.data.type === 'SHEET_SYNCED') {
+          if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
+            triggerImmediateDashboardSync(true);
+          }
+        } else if (event.data.type === 'RESET_LIVE') {
           clearLiveSessionLocally(event.data.empId);
           orientationQuizEngine.clearEmployeeLiveProgress(event.data.empId);
           if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
@@ -241,7 +345,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 3. รับสัญญาณ Storage Event แบบสดทันทีข้ามแท็บ (0ms Fallback)
     window.addEventListener('storage', (e) => {
-      if (e.key === 'orientation_live_ping' || (e.key && e.key.startsWith('orientation_live_'))) {
+      if (e.key === 'orientation_live_ping' || e.key === PENDING_SUBS_KEY || (e.key && e.key.startsWith('orientation_live_'))) {
+        const pendingSubs = getPendingSubmissionsLocally();
+        pendingSubs.forEach(applyLocalSubmissionUpdate);
         if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
           renderDashboard();
         }
@@ -265,6 +371,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setAdminNavActive(navBtnAdminDash);
         switchScreen(screenDashboard);
         renderDashboard();
+        triggerImmediateDashboardSync(true);
       });
     }
 
@@ -379,6 +486,9 @@ document.addEventListener('DOMContentLoaded', () => {
         btnViewSummary.classList.add('active');
         if (btnViewSocrative) btnViewSocrative.classList.remove('active');
         renderDashboard();
+        if (Date.now() - lastSheetSyncAt > 2000) {
+          triggerImmediateDashboardSync(true);
+        }
       });
     }
 
@@ -388,17 +498,22 @@ document.addEventListener('DOMContentLoaded', () => {
         btnViewSocrative.classList.add('active');
         if (btnViewSummary) btnViewSummary.classList.remove('active');
         renderDashboard();
+        if (Date.now() - lastSheetSyncAt > 2000) {
+          triggerImmediateDashboardSync(true);
+        }
       });
     }
 
     // Modal Employee Detail Controls (Socrative View)
     if (btnCloseEmpDetail) {
       btnCloseEmpDetail.addEventListener('click', () => {
+        activeDetailEmpId = null;
         modalEmployeeDetail.classList.add('hidden');
       });
     }
     if (btnCloseEmpDetailFooter) {
       btnCloseEmpDetailFooter.addEventListener('click', () => {
+        activeDetailEmpId = null;
         modalEmployeeDetail.classList.add('hidden');
       });
     }
@@ -425,13 +540,11 @@ document.addEventListener('DOMContentLoaded', () => {
     btnRefreshDashboard.addEventListener('click', async () => {
       btnRefreshDashboard.disabled = true;
       btnRefreshDashboard.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> กำลังโหลด...`;
-      await fetchDataFromGoogleSheet(false);
+      await triggerImmediateDashboardSync(false);
       renderDashboard();
       btnRefreshDashboard.disabled = false;
       btnRefreshDashboard.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> รีเฟรชข้อมูล`;
-      pollCountdown = 5;
-      const countdownEl = document.getElementById('poll-countdown-num');
-      if (countdownEl) countdownEl.textContent = '5';
+      resetPollCountdownUI();
     });
 
     if (btnQuickSyncLive) {
@@ -439,16 +552,14 @@ document.addEventListener('DOMContentLoaded', () => {
         const origText = btnQuickSyncLive.innerHTML;
         btnQuickSyncLive.disabled = true;
         btnQuickSyncLive.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> กำลังดึงข้อมูลสด...`;
-        await fetchDataFromGoogleSheet(false);
+        await triggerImmediateDashboardSync(false);
         renderDashboard();
         btnQuickSyncLive.disabled = false;
         btnQuickSyncLive.innerHTML = `<i class="fa-solid fa-check text-success"></i> อัปเดตแล้ว!`;
         setTimeout(() => {
           btnQuickSyncLive.innerHTML = origText;
         }, 1500);
-        pollCountdown = 5;
-        const countdownEl = document.getElementById('poll-countdown-num');
-        if (countdownEl) countdownEl.textContent = '5';
+        resetPollCountdownUI();
       });
     }
 
@@ -475,6 +586,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setAdminNavActive(navBtnAdminDash);
         switchScreen(screenDashboard);
         renderDashboard();
+        triggerImmediateDashboardSync(true);
       } else {
         alert("รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง");
         inputAdminPass.value = '';
@@ -606,47 +718,112 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // Fetch employees and past submissions from Google Sheet
-  async function fetchDataFromGoogleSheet(silent = false) {
-    if (!googleScriptUrl) return;
+  async function callBackendGet() {
+    if (isGasHost()) {
+      return await new Promise((resolve, reject) => {
+        google.script.run
+          .withSuccessHandler(resolve)
+          .withFailureHandler(reject)
+          .getDashboardData();
+      });
+    }
+    if (!googleScriptUrl) return null;
+    const cacheBuster = Date.now();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
     try {
-      if (!silent) lookupSpinner.classList.remove('hidden');
-      // 🌟 ใส่ cache-buster ป้องกัน Browser แคชผล และกำหนด Timeout 8 วินาทีป้องกันการค้าง
-      const cacheBuster = Date.now();
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
       const resp = await fetch(`${googleScriptUrl}?action=getEmployees&sheet=ผลสอบปฐมนิเทศ&_t=${cacheBuster}`, {
+        cache: 'no-store',
         signal: controller.signal
       });
-      clearTimeout(timeoutId);
-      const data = await resp.json();
-      if (!silent) lookupSpinner.classList.add('hidden');
-
-      if (data.status === 'success') {
-        if (Array.isArray(data.employees)) {
-          orientationQuizEngine.updateEmployeeDatabase(data.employees);
-          try {
-            localStorage.setItem('orientation_cached_employees', JSON.stringify(data.employees));
-          } catch(e) {}
-        }
-        if (Array.isArray(data.submissions)) {
-          orientationQuizEngine.syncSubmissionsLog(data.submissions);
-        }
-        if (Array.isArray(data.liveProgress)) {
-          orientationQuizEngine.syncLiveProgress(data.liveProgress);
-        }
-        // 🌟 ถ้าระหว่างที่กำลังดึงข้อมูล มีการกรอกรหัสพนักงานค้างไว้ ให้ Auto-fill ทันทีที่ข้อมูลมาถึง
-        if (inputEmpId && inputEmpId.value.trim()) {
-          performEmpLookup();
-        }
-        if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
-          renderDashboard();
-        }
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
       }
-    } catch (err) {
-      if (!silent) lookupSpinner.classList.add('hidden');
-      console.warn("Error fetching data from Google Sheet:", err);
+      return await resp.json();
+    } finally {
+      clearTimeout(timeoutId);
     }
+  }
+
+  async function callBackendPost(payload, timeoutMs = 15000) {
+    if (isGasHost()) {
+      return await new Promise((resolve, reject) => {
+        google.script.run
+          .withSuccessHandler(resolve)
+          .withFailureHandler(reject)
+          .processOrientationPost(payload);
+      });
+    }
+    if (!googleScriptUrl) return { status: 'error', message: 'No Google Script URL' };
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(googleScriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      return await resp.json();
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  // Fetch employees and past submissions from Google Sheet
+  async function fetchDataFromGoogleSheet(silent = false) {
+    if (!isGasHost() && !googleScriptUrl) return;
+    if (inFlightFetchPromise) {
+      return inFlightFetchPromise;
+    }
+
+    inFlightFetchPromise = (async () => {
+      try {
+        if (!silent) lookupSpinner.classList.remove('hidden');
+        const data = await callBackendGet();
+        if (!silent) lookupSpinner.classList.add('hidden');
+
+        if (data && data.status === 'success') {
+          if (Array.isArray(data.employees)) {
+            orientationQuizEngine.updateEmployeeDatabase(data.employees);
+            try {
+              localStorage.setItem('orientation_cached_employees', JSON.stringify(data.employees));
+            } catch(e) {}
+          }
+          if (Array.isArray(data.submissions)) {
+            orientationQuizEngine.syncSubmissionsLog(data.submissions);
+          }
+          if (Array.isArray(data.liveProgress)) {
+            orientationQuizEngine.syncLiveProgress(data.liveProgress);
+          }
+
+          // ผสานข้อมูลที่เพิ่งส่งข้อสอบสำเร็จภายใน 90 วินาทีล่าสุด ป้องกันข้อมูลเก่าจากการดึงระหว่างส่งมาทับ
+          const pendingSubs = getPendingSubmissionsLocally();
+          pendingSubs.forEach(applyLocalSubmissionUpdate);
+
+          lastSheetSyncAt = Date.now();
+          updateSyncStatusBadge(true);
+
+          // 🌟 ถ้าระหว่างที่กำลังดึงข้อมูล มีการกรอกรหัสพนักงานค้างไว้ ให้ Auto-fill ทันทีที่ข้อมูลมาถึง
+          if (inputEmpId && inputEmpId.value.trim()) {
+            performEmpLookup();
+          }
+          if (isAdminLoggedIn && !screenDashboard.classList.contains('hidden')) {
+            renderDashboard();
+          }
+        } else {
+          updateSyncStatusBadge(false);
+        }
+      } catch (err) {
+        if (!silent) lookupSpinner.classList.add('hidden');
+        updateSyncStatusBadge(false);
+        console.warn("Error fetching data from Google Sheet:", err);
+      } finally {
+        inFlightFetchPromise = null;
+      }
+    })();
+
+    return inFlightFetchPromise;
   }
 
   // Auto-fill Employee info on typing or blur
@@ -1030,7 +1207,7 @@ document.addEventListener('DOMContentLoaded', () => {
   let pendingLiveSyncData = null;
 
   async function sendLiveProgressSync(liveData) {
-    if (!googleScriptUrl || !liveData) return;
+    if ((!isGasHost() && !googleScriptUrl) || !liveData) return;
 
     // ⚡ ระบบคิวอัจฉริยะ (Sequential Live Sync Queue)
     // หากมีคำขอส่งก่อนหน้ากำลังทำงานอยู่ ให้เก็บ liveData ล่าสุดไว้ใน pendingLiveSyncData
@@ -1041,25 +1218,44 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     isLiveSyncInProgress = true;
+    const compactScreenAnswers = (liveData.screenAnswers || []).map(a => ({
+      screenQ: a.screenQ,
+      screenNumber: a.screenNumber,
+      q: a.q,
+      questionId: a.questionId,
+      ans: a.ans,
+      isCorrect: a.isCorrect,
+      score: a.score
+    }));
+    const compactCanonicalAnswers = (liveData.canonicalAnswers || []).map(a => ({
+      q: a.q,
+      questionId: a.questionId,
+      screenQ: a.screenQ,
+      ans: a.ans,
+      isCorrect: a.isCorrect,
+      score: a.score
+    }));
     const payload = {
       action: 'syncLiveProgress',
-      ...liveData
+      empId: liveData.empId,
+      fullName: liveData.fullName,
+      department: liveData.department,
+      attemptNumber: liveData.attemptNumber,
+      answeredCount: liveData.answeredCount,
+      currentScore: liveData.currentScore,
+      maxScore: liveData.maxScore,
+      percentage: liveData.percentage,
+      isPassed: liveData.isPassed,
+      isSubmitted: false,
+      screenAnswers: compactScreenAnswers,
+      canonicalAnswers: compactCanonicalAnswers
     };
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 7000);
-
     try {
-      await fetch(googleScriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      });
+      await callBackendPost(payload, 12000);
     } catch (err) {
       console.warn('Live sync warning:', err);
     } finally {
-      clearTimeout(timeoutId);
       isLiveSyncInProgress = false;
       if (pendingLiveSyncData) {
         const nextData = pendingLiveSyncData;
@@ -1163,8 +1359,24 @@ document.addEventListener('DOMContentLoaded', () => {
       canonicalAnswers: answersPayload,
       answers: screenAnswers // ค่าเริ่มต้นให้ answers เป็น screen order
     };
+    // ยกเลิกคิว Live Sync ที่ค้างอยู่ไม่ให้ส่งไปทับสถานะหลังส่งข้อสอบ
+    clearTimeout(liveSyncTimeout);
+    pendingLiveSyncData = null;
+
     orientationQuizEngine.recordSubmission(submissionRecord);
     clearLiveSessionLocally(orientationQuizEngine.currentUser.empId);
+    orientationQuizEngine.clearEmployeeLiveProgress(orientationQuizEngine.currentUser.empId);
+    savePendingSubmissionLocally(submissionRecord);
+
+    if (syncChannel) {
+      try {
+        syncChannel.postMessage({
+          type: 'SUBMISSION_COMPLETE',
+          empId: orientationQuizEngine.currentUser.empId,
+          submissionRecord: submissionRecord
+        });
+      } catch (e) {}
+    }
 
     renderResultsScreen(scoreResult);
     switchScreen(screenResult);
@@ -1203,7 +1415,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function sendResultToGoogleSheets(result, answersPayload, screenAnswers) {
-    if (!googleScriptUrl) {
+    if (!isGasHost() && !googleScriptUrl) {
       syncStatusBox.className = 'sync-status-bar';
       syncIcon.className = 'fa-solid fa-circle-info';
       syncStatusText.textContent = 'บันทึกผลสอบลงระบบเรียบร้อยแล้ว';
@@ -1230,18 +1442,18 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     try {
-      const resp = await fetch(googleScriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
-      const res = await resp.json();
-      if (res.status === 'success') {
+      const res = await callBackendPost(payload, 25000);
+      if (res && res.status === 'success') {
         syncStatusBox.className = 'sync-status-bar success';
         syncIcon.className = 'fa-solid fa-circle-check';
         syncStatusText.textContent = 'บันทึกข้อมูลลง Google Sheet เรียบร้อยแล้ว ✓';
+        if (syncChannel) {
+          try {
+            syncChannel.postMessage({ type: 'SHEET_SYNCED', empId: payload.empId });
+          } catch (e) {}
+        }
       } else {
-        throw new Error(res.message || "Unknown response");
+        throw new Error((res && res.message) || "Unknown response");
       }
     } catch (e) {
       console.warn("Google Sheet POST error:", e);
@@ -1274,7 +1486,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 3. ส่งคำสั่งรีเซ็ตไปยัง Google Apps Script เบื้องหลัง
-    if (googleScriptUrl) {
+    if (isGasHost()) {
+      try {
+        google.script.run.processOrientationPost({ action: 'resetLiveProgress', empId: empId });
+      } catch (e) {}
+    } else if (googleScriptUrl) {
       const payload = JSON.stringify({ action: 'resetLiveProgress', empId: empId });
       if (navigator.sendBeacon) {
         const blob = new Blob([payload], { type: 'text/plain;charset=utf-8' });
@@ -1314,12 +1530,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 3. ส่งคำสั่งรีเซ็ตไปยัง Google Apps Script (เบื้องหลัง)
-    if (googleScriptUrl) {
-      fetch(googleScriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'resetLiveProgress', empId: empId })
-      }).catch(() => {});
+    if (isGasHost() || googleScriptUrl) {
+      callBackendPost({ action: 'resetLiveProgress', empId: empId }).catch(() => {});
     }
 
     alert("ออกจากห้องสอบและล้างสถานะข้อสอบเรียบร้อยแล้วค่ะ คุณสามารถเข้าสู่ระบบเพื่อเริ่มทำใหม่ได้ทันที");
@@ -1369,13 +1581,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 4. ส่งไปลบในชีตความคืบหน้าเรียลไทม์ และรอให้เสร็จสิ้น (await)
-    if (googleScriptUrl) {
+    if (isGasHost() || googleScriptUrl) {
       try {
-        await fetch(googleScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'resetLiveProgress', empId: empId })
-        });
+        await callBackendPost({ action: 'resetLiveProgress', empId: empId });
       } catch (err) {
         console.warn('Backend resetLiveProgress error:', err);
       }
@@ -1435,13 +1643,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 4. ส่งไปลบในชีต Google Sheets และรอจนเสร็จสิ้น (await)
-    if (googleScriptUrl) {
+    if (isGasHost() || googleScriptUrl) {
       try {
-        await fetch(googleScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'resetLiveProgress', empId: 'ALL' })
-        });
+        await callBackendPost({ action: 'resetLiveProgress', empId: 'ALL' });
       } catch (err) {
         console.warn('Backend resetAllLiveProgress error:', err);
       }
@@ -1465,57 +1669,70 @@ document.addEventListener('DOMContentLoaded', () => {
    * 2. ตารางตรวจคำตอบข้อ 1 - 25 สไตล์ Socrative (Socrative Matrix Mode)
    * พร้อม Item Analysis % ความถูกต้องรายข้อ 1 - 25
    */
-  function renderDashboard() {
-    const search = (dashSearchInput.value || '').trim().toLowerCase();
-    const filterStatus = dashFilterStatus.value;
-
-    // 1. รวบรวมรายชื่อพนักงานทั้งหมด
+  function buildEvaluatedRosterList() {
+    // 1. รวบรวมรายชื่อพนักงานทั้งหมด (จาก Name + ประวัติสอบ + ความคืบหน้าสด + Local)
     const rosterMap = new Map();
 
-    orientationQuizEngine.employeeDatabase.forEach(emp => {
-      const cleanId = orientationQuizEngine.cleanEmpId(emp.empId);
-      if (cleanId) {
+    const ensureRosterEntry = (empId, fullName = '', department = '') => {
+      const cleanId = orientationQuizEngine.cleanEmpId(empId);
+      if (!cleanId) return null;
+      if (!rosterMap.has(cleanId)) {
         rosterMap.set(cleanId, {
-          empId: emp.empId,
-          fullName: emp.fullName || '',
-          department: emp.department || '',
+          empId: empId,
+          fullName: fullName || '',
+          department: department || '',
           submissions: []
         });
+      } else {
+        const entry = rosterMap.get(cleanId);
+        if (!entry.fullName && fullName) entry.fullName = fullName;
+        if (!entry.department && department) entry.department = department;
       }
+      return rosterMap.get(cleanId);
+    };
+
+    orientationQuizEngine.employeeDatabase.forEach(emp => {
+      ensureRosterEntry(emp.empId, emp.fullName, emp.department);
     });
 
     // นำประวัติการส่งข้อสอบมาจับคู่กับพนักงาน
     orientationQuizEngine.submissionsLog.forEach(sub => {
-      const cleanId = orientationQuizEngine.cleanEmpId(sub.empId);
-      if (!cleanId) return;
-
-      if (!rosterMap.has(cleanId)) {
-        rosterMap.set(cleanId, {
-          empId: sub.empId,
-          fullName: sub.fullName || '',
-          department: sub.department || '',
-          submissions: []
-        });
-      }
-
-      rosterMap.get(cleanId).submissions.push(sub);
+      const entry = ensureRosterEntry(sub.empId, sub.fullName, sub.department);
+      if (entry) entry.submissions.push(sub);
     });
+
+    // รวมพนักงานที่กำลังทำข้อสอบสด (แม้ยังไม่มีรายชื่อในแท็บ Name) เพื่อให้แสดงบนแดชบอร์ดทันที
+    orientationQuizEngine.liveProgressLog.forEach(live => {
+      if (live && !live.isSubmitted) {
+        ensureRosterEntry(live.empId, live.fullName, live.department);
+      }
+    });
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('orientation_live_')) {
+          const parsed = JSON.parse(localStorage.getItem(k) || 'null');
+          if (parsed && parsed.empId && !parsed.isSubmitted) {
+            ensureRosterEntry(parsed.empId, parsed.fullName, parsed.department);
+          }
+        }
+      }
+    } catch (e) {}
 
     // 2. ประเมินผลสถานะและดึงคำตอบล่าสุดของแต่ละคน
     const evaluatedList = [];
     rosterMap.forEach((person) => {
       const subs = person.submissions;
       const hasTaken = subs.length > 0;
-
-      // ตรวจสอบความคืบหน้าแบบสด (Real-time Live Progress)
       const cleanId = orientationQuizEngine.cleanEmpId(person.empId);
+
       // 1) เช็คจาก Local Storage (ทำงานทันที 0ms ข้ามแท็บ / เครื่องเดียวกัน)
       const localLive = getLiveSessionLocally(person.empId);
       // 2) เช็คจาก Google Sheet Backend (สำหรับการใช้งานข้ามอุปกรณ์/มือถือ)
       const remoteLive = orientationQuizEngine.getEmployeeLiveProgress(person.empId);
-      // 3) เช็คจาก In-memory Session
+      // 3) เช็คจาก In-memory Session (เฉพาะกรณีที่ยังไม่ได้กดส่งข้อสอบ)
       let memLive = null;
-      if (orientationQuizEngine.currentUser && orientationQuizEngine.currentUser.empId) {
+      if (!orientationQuizEngine.isExamSubmitted && orientationQuizEngine.currentUser && orientationQuizEngine.currentUser.empId) {
         if (orientationQuizEngine.cleanEmpId(orientationQuizEngine.currentUser.empId) === cleanId) {
           const mScore = orientationQuizEngine.calculateScore();
           const mAnsCount = orientationQuizEngine.getAnsweredCount();
@@ -1560,35 +1777,27 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
 
-      // 🌟 เลือกระเบียนข้อมูลสดที่ใหม่และมีจำนวนข้อที่ตอบมากที่สุด (Most Complete & Recent)
-      const candidates = [localLive, remoteLive, memLive].filter(Boolean);
+      // 🌟 คัดกรองเฉพาะข้อมูลสดที่ยังไม่ได้ส่งและเป็นรอบที่ยังไม่ถูกส่งเข้าระบบ
+      const activeCandidates = [localLive, remoteLive, memLive].filter(rec => {
+        if (!rec || rec.isSubmitted) return false;
+        const liveAttempt = parseInt(rec.attemptNumber, 10) || 1;
+        const liveAnsCount = rec.answeredCount || (rec.answers || []).length || 0;
+        if (liveAnsCount <= 0) return false;
+        if (hasTaken && liveAttempt <= subs.length) return false;
+        return true;
+      });
+
       let liveRec = null;
-      if (candidates.length > 0) {
-        // เรียงตามจำนวนข้อที่ตอบมากที่สุด (answeredCount) เพื่อให้ได้ข้อมูลสดล่าสุดเสมอ
-        candidates.sort((a, b) => (b.answeredCount || 0) - (a.answeredCount || 0));
-        liveRec = candidates[0];
+      if (activeCandidates.length > 0) {
+        activeCandidates.sort((a, b) => {
+          const attDiff = (parseInt(b.attemptNumber, 10) || 1) - (parseInt(a.attemptNumber, 10) || 1);
+          if (attDiff !== 0) return attDiff;
+          return (b.answeredCount || 0) - (a.answeredCount || 0);
+        });
+        liveRec = activeCandidates[0];
       }
 
-      // 🌟 ตรวจสอบว่ากำลังทำข้อสอบอยู่จริงหรือไม่:
-      // 1) ถ้าเคยสอบแล้ว (hasTaken === true):
-      //    จะถือว่ากำลังสอบสดก็ต่อเมื่อเป็นการทำข้อสอบรอบใหม่ (attemptNumber > subs.length) และมีคำตอบ (answeredCount > 0)
-      //    หากยังไม่เริ่มรอบใหม่ ให้แสดงผลสอบเดิมล่าสุดเสมอ (ผ่าน / ไม่ผ่าน พร้อมคะแนนและ %)
-      // 2) ถ้ายังไม่เคยสอบเลย (hasTaken === false):
-      //    จะถือว่ากำลังสอบสดเมื่อมี liveRec ที่ยังไม่ส่ง (isSubmitted !== true) และมีการตอบข้อสอบ (answeredCount > 0)
-      let isLiveActive = false;
-      if (liveRec && !liveRec.isSubmitted) {
-        const liveAttempt = parseInt(liveRec.attemptNumber, 10) || 1;
-        const liveAnsCount = liveRec.answeredCount || (liveRec.answers || []).length || 0;
-        if (hasTaken) {
-          if (liveAttempt > subs.length && liveAnsCount > 0) {
-            isLiveActive = true;
-          }
-        } else {
-          if (liveAnsCount > 0) {
-            isLiveActive = true;
-          }
-        }
-      }
+      const isLiveActive = Boolean(liveRec);
 
       let status = 'PENDING';
       let latestScore = null;
@@ -1606,7 +1815,7 @@ document.addEventListener('DOMContentLoaded', () => {
         latestScore = liveRec.currentScore !== undefined ? liveRec.currentScore : 0;
         latestMaxScore = 25;
         latestPercent = Math.round((latestScore / latestMaxScore) * 100);
-        latestAttempt = liveRec.attemptNumber || (subs.length + 1);
+        latestAttempt = parseInt(liveRec.attemptNumber, 10) || (subs.length + 1);
         answeredCount = liveRec.answeredCount || 0;
         latestTimestamp = `กำลังทำข้อสอบสด (${answeredCount}/25)`;
 
@@ -1637,19 +1846,15 @@ document.addEventListener('DOMContentLoaded', () => {
         latestTimestamp = latestSub.timestamp || '-';
         answeredCount = 25;
 
-        latestScreenAnswers = Array.isArray(latestSub.screenAnswers) && latestSub.screenAnswers.length > 0 
-          ? latestSub.screenAnswers 
+        latestScreenAnswers = Array.isArray(latestSub.screenAnswers) && latestSub.screenAnswers.length > 0
+          ? latestSub.screenAnswers
           : (Array.isArray(latestSub.answers) ? latestSub.answers : []);
-        latestCanonicalAnswers = Array.isArray(latestSub.canonicalAnswers) && latestSub.canonicalAnswers.length > 0 
-          ? latestSub.canonicalAnswers 
+        latestCanonicalAnswers = Array.isArray(latestSub.canonicalAnswers) && latestSub.canonicalAnswers.length > 0
+          ? latestSub.canonicalAnswers
           : (Array.isArray(latestSub.answers) ? latestSub.answers : []);
         latestAnswers = latestScreenAnswers.length > 0 ? latestScreenAnswers : latestSub.answers;
 
-        if (latestScore >= 20) {
-          status = 'PASS';
-        } else {
-          status = 'FAIL';
-        }
+        status = latestScore >= 20 ? 'PASS' : 'FAIL';
       }
 
       evaluatedList.push({
@@ -1668,6 +1873,19 @@ document.addEventListener('DOMContentLoaded', () => {
         answers: latestScreenAnswers.length > 0 ? latestScreenAnswers : latestAnswers
       });
     });
+
+    return evaluatedList;
+  }
+
+  function renderDashboard() {
+    const search = (dashSearchInput.value || '').trim().toLowerCase();
+    const filterStatus = dashFilterStatus.value;
+
+    const tableContainer = document.getElementById('dash-table-container');
+    const prevTableScrollTop = tableContainer ? tableContainer.scrollTop : 0;
+    const prevTableScrollLeft = tableContainer ? tableContainer.scrollLeft : 0;
+
+    const evaluatedList = buildEvaluatedRosterList();
 
     // 3. คำนวณภาพรวม 4 เมตริก
     const totalCount = evaluatedList.length;
@@ -1706,6 +1924,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 6. แสดงผลตาราง (Overview หรือ Socrative Matrix)
     renderTableViews(filteredList);
+
+    if (tableContainer) {
+      tableContainer.scrollTop = prevTableScrollTop;
+      tableContainer.scrollLeft = prevTableScrollLeft;
+    }
+
+    // 7. อัปเดต Modal ดูผลรายบุคคลแบบสดถ้ากำลังเปิดค้างไว้
+    if (activeDetailEmpId && modalEmployeeDetail && !modalEmployeeDetail.classList.contains('hidden')) {
+      const cleanDetailTarget = orientationQuizEngine.cleanEmpId(activeDetailEmpId);
+      const updatedPerson = evaluatedList.find(p => orientationQuizEngine.cleanEmpId(p.empId) === cleanDetailTarget);
+      if (updatedPerson) {
+        showEmployeeSocrativeDetail(updatedPerson);
+      }
+    }
   }
 
   /**
@@ -2084,6 +2316,7 @@ document.addEventListener('DOMContentLoaded', () => {
    */
   function showEmployeeSocrativeDetail(person) {
     if (!modalEmployeeDetail) return;
+    activeDetailEmpId = person.empId;
 
     modalEmpDetailTitle.innerHTML = `<i class="fa-solid fa-file-lines text-primary"></i> ผลสอบ 25 ข้อแนว Socrative: ${person.fullName}`;
     modalEmpDetailSubtitle.textContent = `รหัสพนักงาน: ${person.empId} | แผนก: ${person.department} | รอบที่ทำ: ครั้งที่ ${person.attemptCount || 1}`;
@@ -2238,189 +2471,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const search = (dashSearchInput.value || '').trim().toLowerCase();
     const filterStatus = dashFilterStatus.value;
 
-    const rosterMap = new Map();
-    orientationQuizEngine.employeeDatabase.forEach(emp => {
-      const cleanId = orientationQuizEngine.cleanEmpId(emp.empId);
-      if (cleanId) {
-        rosterMap.set(cleanId, {
-          empId: emp.empId,
-          fullName: emp.fullName || '',
-          department: emp.department || '',
-          submissions: []
-        });
-      }
-    });
-
-    orientationQuizEngine.submissionsLog.forEach(sub => {
-      const cleanId = orientationQuizEngine.cleanEmpId(sub.empId);
-      if (!cleanId) return;
-      if (!rosterMap.has(cleanId)) {
-        rosterMap.set(cleanId, {
-          empId: sub.empId,
-          fullName: sub.fullName || '',
-          department: sub.department || '',
-          submissions: []
-        });
-      }
-      rosterMap.get(cleanId).submissions.push(sub);
-    });
-
-    const evaluatedList = [];
-    rosterMap.forEach((person) => {
-      const subs = person.submissions;
-      const hasTaken = subs.length > 0;
-
-      // ตรวจสอบความคืบหน้าแบบสด (Real-time Live Progress)
-      const cleanId = orientationQuizEngine.cleanEmpId(person.empId);
-      // 1) เช็คจาก Local Storage (ทำงานทันที 0ms ข้ามแท็บ / เครื่องเดียวกัน)
-      const localLive = getLiveSessionLocally(person.empId);
-      // 2) เช็คจาก Google Sheet Backend (สำหรับการใช้งานข้ามอุปกรณ์/มือถือ)
-      const remoteLive = orientationQuizEngine.getEmployeeLiveProgress(person.empId);
-      // 3) เช็คจาก In-memory Session
-      let memLive = null;
-      if (orientationQuizEngine.currentUser && orientationQuizEngine.currentUser.empId) {
-        if (orientationQuizEngine.cleanEmpId(orientationQuizEngine.currentUser.empId) === cleanId) {
-          const mScore = orientationQuizEngine.calculateScore();
-          const mAnsCount = orientationQuizEngine.getAnsweredCount();
-          if (mAnsCount > 0) {
-            const mScreenAns = mScore.details.map((d, idx) => ({
-              screenQ: idx + 1,
-              screenNumber: idx + 1,
-              q: d.questionId,
-              questionId: d.questionId,
-              questionText: d.questionText || '',
-              ans: d.userAnswer,
-              correct: d.correctAnswer,
-              score: d.itemScore,
-              isCorrect: d.isCorrect,
-              status: d.status,
-              explanation: d.explanation || ''
-            }));
-            const mCanonAns = [...mScore.details].sort((a, b) => a.questionId - b.questionId).map(d => ({
-              q: d.questionId,
-              questionId: d.questionId,
-              screenQ: d.screenNumber,
-              questionText: d.questionText || '',
-              ans: d.userAnswer,
-              correct: d.correctAnswer,
-              score: d.itemScore,
-              isCorrect: d.isCorrect,
-              status: d.status,
-              explanation: d.explanation || ''
-            }));
-
-            memLive = {
-              currentScore: mScore.totalScore,
-              maxScore: mScore.maxScore,
-              answeredCount: mAnsCount,
-              attemptNumber: orientationQuizEngine.currentUser.attemptNumber || (subs.length + 1),
-              isSubmitted: false,
-              screenAnswers: mScreenAns,
-              canonicalAnswers: mCanonAns,
-              answers: mScreenAns
-            };
-          }
-        }
-      }
-
-      // 🌟 เลือกระเบียนข้อมูลสดที่ใหม่และมีจำนวนข้อที่ตอบมากที่สุด (Most Complete & Recent)
-      const candidates = [localLive, remoteLive, memLive].filter(Boolean);
-      let liveRec = null;
-      if (candidates.length > 0) {
-        // เรียงตามจำนวนข้อที่ตอบมากที่สุด (answeredCount) เพื่อให้ได้ข้อมูลสดล่าสุดเสมอ
-        candidates.sort((a, b) => (b.answeredCount || 0) - (a.answeredCount || 0));
-        liveRec = candidates[0];
-      }
-
-      // 🌟 ตรวจสอบว่ากำลังทำข้อสอบอยู่จริงหรือไม่:
-      // 1) ถ้าเคยสอบแล้ว (hasTaken === true):
-      //    จะถือว่ากำลังสอบสดก็ต่อเมื่อเป็นการทำข้อสอบรอบใหม่ (attemptNumber > subs.length) และมีคำตอบ (answeredCount > 0)
-      //    หากยังไม่เริ่มรอบใหม่ ให้แสดงผลสอบเดิมล่าสุดเสมอ (ผ่าน / ไม่ผ่าน พร้อมคะแนนและ %)
-      // 2) ถ้ายังไม่เคยสอบเลย (hasTaken === false):
-      //    จะถือว่ากำลังสอบสดเมื่อมี liveRec ที่ยังไม่ส่ง (isSubmitted !== true) และมีการตอบข้อสอบ (answeredCount > 0)
-      let isLiveActive = false;
-      if (liveRec && !liveRec.isSubmitted) {
-        const liveAttempt = parseInt(liveRec.attemptNumber, 10) || 1;
-        const liveAnsCount = liveRec.answeredCount || (liveRec.answers || []).length || 0;
-        if (hasTaken) {
-          if (liveAttempt > subs.length && liveAnsCount > 0) {
-            isLiveActive = true;
-          }
-        } else {
-          if (liveAnsCount > 0) {
-            isLiveActive = true;
-          }
-        }
-      }
-
-      let status = 'PENDING';
-      let latestScore = null;
-      let latestMaxScore = 25;
-      let latestPercent = null;
-      let latestAttempt = 0;
-      let latestTimestamp = '-';
-      let latestScreenAnswers = [];
-      let latestCanonicalAnswers = [];
-      let latestAnswers = [];
-
-      if (isLiveActive) {
-        status = 'IN_PROGRESS';
-        latestScore = liveRec.currentScore !== undefined ? liveRec.currentScore : 0;
-        latestMaxScore = 25;
-        latestPercent = Math.round((latestScore / latestMaxScore) * 100);
-        latestAttempt = liveRec.attemptNumber || (subs.length + 1);
-        latestTimestamp = `กำลังทำข้อสอบสด (${liveRec.answeredCount || 0}/25)`;
-
-        let liveScreenAnswers = [];
-        let liveCanonicalAnswers = [];
-
-        if (Array.isArray(liveRec.screenAnswers) && liveRec.screenAnswers.length > 0) {
-          liveScreenAnswers = liveRec.screenAnswers;
-        } else if (Array.isArray(liveRec.answers)) {
-          liveScreenAnswers = liveRec.answers;
-        }
-
-        if (Array.isArray(liveRec.canonicalAnswers) && liveRec.canonicalAnswers.length > 0) {
-          liveCanonicalAnswers = liveRec.canonicalAnswers;
-        } else if (Array.isArray(liveScreenAnswers) && liveScreenAnswers.length > 0) {
-          liveCanonicalAnswers = [...liveScreenAnswers].filter(a => a && (a.q || a.questionId)).sort((a, b) => (a.q || a.questionId) - (b.q || b.questionId));
-        }
-
-        latestScreenAnswers = liveScreenAnswers;
-        latestCanonicalAnswers = liveCanonicalAnswers;
-        latestAnswers = liveScreenAnswers;
-      } else if (hasTaken) {
-        const latestSub = subs[0];
-        latestScore = latestSub.score;
-        latestMaxScore = latestSub.maxScore || 25;
-        latestPercent = Math.round((latestScore / latestMaxScore) * 100);
-        latestAttempt = subs.length;
-        latestTimestamp = latestSub.timestamp || '-';
-        latestScreenAnswers = Array.isArray(latestSub.screenAnswers) && latestSub.screenAnswers.length > 0 
-          ? latestSub.screenAnswers 
-          : (Array.isArray(latestSub.answers) ? latestSub.answers : []);
-        latestCanonicalAnswers = Array.isArray(latestSub.canonicalAnswers) && latestSub.canonicalAnswers.length > 0 
-          ? latestSub.canonicalAnswers 
-          : (Array.isArray(latestSub.answers) ? latestSub.answers : []);
-        latestAnswers = latestScreenAnswers.length > 0 ? latestScreenAnswers : latestSub.answers;
-        status = latestScore >= 20 ? 'PASS' : 'FAIL';
-      }
-
-      evaluatedList.push({
-        empId: person.empId,
-        fullName: person.fullName,
-        department: person.department,
-        status: status,
-        score: latestScore,
-        maxScore: latestMaxScore,
-        percentage: latestPercent,
-        attemptCount: latestAttempt,
-        latestTimestamp: latestTimestamp,
-        screenAnswers: latestScreenAnswers,
-        canonicalAnswers: latestCanonicalAnswers,
-        answers: latestScreenAnswers.length > 0 ? latestScreenAnswers : latestAnswers
-      });
-    });
+    const evaluatedList = buildEvaluatedRosterList();
 
     const filtered = evaluatedList.filter(item => {
       const matchSearch = !search ||
@@ -2619,5 +2670,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!text) return '';
     return text.replace(/"/g, '&quot;');
   }
+
+  // Initialize System after all state declarations are initialized (prevents ES6 TDZ ReferenceError)
+  init();
 });
 
