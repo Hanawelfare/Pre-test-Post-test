@@ -11,7 +11,7 @@
   <!-- FontAwesome Icons -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   <!-- CSS Styles -->
-  <link rel="stylesheet" href="./orientation-style.css?v=2.6">
+  <link rel="stylesheet" href="./orientation-style.css?v=2.7">
 </head>
 <body>
   <div class="background-decor">
@@ -383,6 +383,7 @@
               <input type="checkbox" id="toggle-live-polling" checked>
               <span class="live-dot pulse"></span>
               <span>Live (<span id="poll-countdown-num">5</span>วิ)</span>
+              <span id="dash-last-sync-time" style="font-size:0.75rem; color:#0369a1; font-weight:500; margin-left:2px;"></span>
             </label>
 
             <button type="button" id="btn-quick-sync-live" class="btn btn-outline btn-sm" title="ดึงข้อมูลสดล่าสุดจาก Google Sheet ทันทีโดยไม่ต้องรอ" style="font-weight:600; color:#0284c7; border-color:#bae6fd; background:#f0f9ff;">
@@ -557,7 +558,7 @@
   </div>
 
   <!-- Scripts -->
-  <script src="./orientation-quiz.js?v=2.6"></script>
-  <script src="./orientation-app.js?v=2.6"></script>
+  <script src="./orientation-quiz.js?v=2.7"></script>
+  <script src="./orientation-app.js?v=2.7"></script>
 </body>
 </html>
