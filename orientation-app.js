@@ -93,10 +93,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Dashboard & Socrative Elements
   const dashTotalEmp = document.getElementById('dash-total-emp');
+  const dashTotalLabel = document.getElementById('dash-total-label');
   const dashPassCount = document.getElementById('dash-pass-count');
   const dashFailCount = document.getElementById('dash-fail-count');
   const dashPendingCount = document.getElementById('dash-pending-count');
+  const dashGroupSummaryCard = document.getElementById('dash-group-summary-card');
+  const dashGroupSummaryGrid = document.getElementById('dash-group-summary-grid');
+  const dashActiveBatchBadge = document.getElementById('dash-active-batch-badge');
   const dashSearchInput = document.getElementById('dash-search-input');
+  const dashFilterBatch = document.getElementById('dash-filter-batch');
   const dashFilterStatus = document.getElementById('dash-filter-status');
   const dashTableHead = document.getElementById('dash-table-head');
   const dashTableBody = document.getElementById('dash-table-body');
@@ -121,6 +126,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const modalEmpDetailList = document.getElementById('modal-emp-detail-list');
 
   let currentDashboardView = 'overview'; // 'overview' or 'socrative'
+  let selectedBatchFilter = 'ALL';
+  let hasUserSelectedBatch = false;
 
   // Admin Modals
   const modalAdminAuth = document.getElementById('modal-admin-auth');
@@ -564,6 +571,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     dashSearchInput.addEventListener('input', renderDashboard);
+    if (dashFilterBatch) {
+      dashFilterBatch.addEventListener('change', () => {
+        selectedBatchFilter = dashFilterBatch.value || 'ALL';
+        hasUserSelectedBatch = true;
+        renderDashboard();
+      });
+    }
     dashFilterStatus.addEventListener('change', renderDashboard);
     btnExportCsv.addEventListener('click', exportDashboardCsv);
     if (btnResetAllLive) {
@@ -1669,11 +1683,165 @@ document.addEventListener('DOMContentLoaded', () => {
    * 2. ตารางตรวจคำตอบข้อ 1 - 25 สไตล์ Socrative (Socrative Matrix Mode)
    * พร้อม Item Analysis % ความถูกต้องรายข้อ 1 - 25
    */
+  function parseBatchDateValue(batchStr) {
+    if (!batchStr) return null;
+    const m = String(batchStr).trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!m) return null;
+    const day = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    let year = parseInt(m[3], 10);
+    if (year > 2400) year -= 543; // แปลง พ.ศ. -> ค.ศ.
+    const dt = new Date(year, month - 1, day);
+    return isNaN(dt.getTime()) ? null : dt.getTime();
+  }
+
+  function resolveBatchMetadata(evaluatedList) {
+    const nameBatchOrder = [];
+    const seenNameBatches = new Set();
+    orientationQuizEngine.employeeDatabase.forEach(emp => {
+      const b = (emp.batch && String(emp.batch).trim()) ? String(emp.batch).trim() : 'ไม่ระบุรุ่น';
+      if (!seenNameBatches.has(b)) {
+        seenNameBatches.add(b);
+        nameBatchOrder.push(b);
+      }
+    });
+
+    const allBatchOrder = [];
+    const seenAll = new Set();
+    nameBatchOrder.forEach(b => {
+      if (!seenAll.has(b)) {
+        seenAll.add(b);
+        allBatchOrder.push(b);
+      }
+    });
+    evaluatedList.forEach(item => {
+      const b = item.batch || 'ไม่ระบุรุ่น';
+      if (!seenAll.has(b)) {
+        seenAll.add(b);
+        allBatchOrder.push(b);
+      }
+    });
+
+    const realNamedBatches = nameBatchOrder.filter(b => b !== 'ไม่ระบุรุ่น');
+    let latestBatch = 'ALL';
+    if (realNamedBatches.length > 0) {
+      const parsedDates = realNamedBatches.map(b => ({ batch: b, ts: parseBatchDateValue(b) }));
+      if (parsedDates.every(x => x.ts !== null)) {
+        parsedDates.sort((a, b) => b.ts - a.ts);
+        latestBatch = parsedDates[0].batch;
+      } else {
+        latestBatch = realNamedBatches[realNamedBatches.length - 1];
+      }
+    }
+
+    return {
+      batches: allBatchOrder,
+      latestBatch: latestBatch
+    };
+  }
+
+  function syncBatchFilterControl(batchMeta) {
+    const { batches, latestBatch } = batchMeta;
+
+    if (!hasUserSelectedBatch) {
+      selectedBatchFilter = latestBatch;
+    } else if (selectedBatchFilter !== 'ALL' && !batches.includes(selectedBatchFilter)) {
+      selectedBatchFilter = latestBatch;
+    }
+
+    if (dashFilterBatch) {
+      dashFilterBatch.innerHTML = `<option value="ALL">📅 รวมทุกรุ่น / ทุกกลุ่ม (ทั้งหมด)</option>`;
+      batches.forEach(b => {
+        const opt = document.createElement('option');
+        opt.value = b;
+        opt.textContent = (b === latestBatch && latestBatch !== 'ALL') ? `📅 รุ่น: ${b} (กลุ่มล่าสุด)` : `📅 รุ่น: ${b}`;
+        dashFilterBatch.appendChild(opt);
+      });
+      dashFilterBatch.value = selectedBatchFilter;
+    }
+
+    return selectedBatchFilter;
+  }
+
+  function renderGroupSummaryCards(evaluatedList, batchMeta, activeBatch) {
+    if (!dashGroupSummaryCard || !dashGroupSummaryGrid) return;
+    const { batches, latestBatch } = batchMeta;
+
+    // แสดงการ์ดสรุปแยกกลุ่มเมื่อมีข้อมูลในระบบ
+    if (evaluatedList.length === 0) {
+      dashGroupSummaryCard.classList.add('hidden');
+      return;
+    }
+    dashGroupSummaryCard.classList.remove('hidden');
+
+    if (dashActiveBatchBadge) {
+      dashActiveBatchBadge.textContent = activeBatch === 'ALL'
+        ? 'กำลังแสดง: รวมทั้งหมดทุกกลุ่ม'
+        : `กำลังแสดง: รุ่น ${activeBatch}${activeBatch === latestBatch ? ' (กลุ่มล่าสุด)' : ''}`;
+    }
+
+    const buildStatsForGroup = (list) => {
+      const total = list.length;
+      const pass = list.filter(e => e.status === 'PASS').length;
+      const fail = list.filter(e => e.status === 'FAIL').length;
+      const live = list.filter(e => e.status === 'IN_PROGRESS').length;
+      const pending = list.filter(e => e.status === 'PENDING').length;
+      const passPct = total > 0 ? Math.round((pass / total) * 100) : 0;
+      return { total, pass, fail, live, pending, passPct };
+    };
+
+    dashGroupSummaryGrid.innerHTML = '';
+
+    const createGroupCard = (key, titleHtml, list) => {
+      const st = buildStatsForGroup(list);
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = `group-chip-card${activeBatch === key ? ' active' : ''}`;
+      card.innerHTML = `
+        <div class="group-chip-title">
+          <span>${titleHtml}</span>
+          <span style="color:#0369a1; font-size:0.82rem;">${st.total} คน</span>
+        </div>
+        <div class="group-chip-stats">
+          <span class="group-stat-pill pass">✓ ผ่าน ${st.pass} (${st.passPct}%)</span>
+          ${st.fail > 0 ? `<span class="group-stat-pill fail">✗ ไม่ผ่าน ${st.fail}</span>` : ''}
+          ${st.live > 0 ? `<span class="group-stat-pill live">● กำลังทำ ${st.live}</span>` : ''}
+          ${st.pending > 0 ? `<span class="group-stat-pill pending">รอสอบ ${st.pending}</span>` : ''}
+        </div>
+      `;
+      card.addEventListener('click', () => {
+        selectedBatchFilter = key;
+        hasUserSelectedBatch = true;
+        if (dashFilterBatch) dashFilterBatch.value = key;
+        renderDashboard();
+      });
+      dashGroupSummaryGrid.appendChild(card);
+    };
+
+    // 1. การ์ด "รวมทั้งหมด"
+    createGroupCard('ALL', `<i class="fa-solid fa-globe text-primary"></i> รวมทั้งหมด`, evaluatedList);
+
+    // 2. การ์ดแยกแต่ละกลุ่ม/รุ่น (แสดงกลุ่มล่าสุดขึ้นก่อนเพื่อให้เห็นทันที)
+    const displayBatches = [...batches];
+    if (latestBatch !== 'ALL' && displayBatches.includes(latestBatch)) {
+      displayBatches.sort((a, b) => (a === latestBatch ? -1 : b === latestBatch ? 1 : 0));
+    }
+
+    displayBatches.forEach(batchName => {
+      const groupRows = evaluatedList.filter(e => e.batch === batchName);
+      const isLatest = (batchName === latestBatch && latestBatch !== 'ALL');
+      const labelHtml = isLatest
+        ? `<i class="fa-solid fa-star" style="color:#f59e0b;"></i> ${escapeHtml(batchName)} <small style="color:#0284c7; font-weight:700;">(ล่าสุด)</small>`
+        : `<i class="fa-solid fa-users-rectangle" style="color:#64748b;"></i> ${escapeHtml(batchName)}`;
+      createGroupCard(batchName, labelHtml, groupRows);
+    });
+  }
+
   function buildEvaluatedRosterList() {
     // 1. รวบรวมรายชื่อพนักงานทั้งหมด (จาก Name + ประวัติสอบ + ความคืบหน้าสด + Local)
     const rosterMap = new Map();
 
-    const ensureRosterEntry = (empId, fullName = '', department = '') => {
+    const ensureRosterEntry = (empId, fullName = '', department = '', batch = '') => {
       const cleanId = orientationQuizEngine.cleanEmpId(empId);
       if (!cleanId) return null;
       if (!rosterMap.has(cleanId)) {
@@ -1681,30 +1849,33 @@ document.addEventListener('DOMContentLoaded', () => {
           empId: empId,
           fullName: fullName || '',
           department: department || '',
+          batch: batch || '',
           submissions: []
         });
       } else {
         const entry = rosterMap.get(cleanId);
         if (!entry.fullName && fullName) entry.fullName = fullName;
         if (!entry.department && department) entry.department = department;
+        if (!entry.batch && batch) entry.batch = batch;
       }
       return rosterMap.get(cleanId);
     };
 
     orientationQuizEngine.employeeDatabase.forEach(emp => {
-      ensureRosterEntry(emp.empId, emp.fullName, emp.department);
+      const empBatch = (emp.batch && String(emp.batch).trim()) ? String(emp.batch).trim() : 'ไม่ระบุรุ่น';
+      ensureRosterEntry(emp.empId, emp.fullName, emp.department, empBatch);
     });
 
     // นำประวัติการส่งข้อสอบมาจับคู่กับพนักงาน
     orientationQuizEngine.submissionsLog.forEach(sub => {
-      const entry = ensureRosterEntry(sub.empId, sub.fullName, sub.department);
+      const entry = ensureRosterEntry(sub.empId, sub.fullName, sub.department, 'ประวัติเดิม (นอกชีต Name)');
       if (entry) entry.submissions.push(sub);
     });
 
     // รวมพนักงานที่กำลังทำข้อสอบสด (แม้ยังไม่มีรายชื่อในแท็บ Name) เพื่อให้แสดงบนแดชบอร์ดทันที
     orientationQuizEngine.liveProgressLog.forEach(live => {
       if (live && !live.isSubmitted) {
-        ensureRosterEntry(live.empId, live.fullName, live.department);
+        ensureRosterEntry(live.empId, live.fullName, live.department, 'นอกชีต Name (กำลังสอบ)');
       }
     });
     try {
@@ -1713,7 +1884,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (k && k.startsWith('orientation_live_')) {
           const parsed = JSON.parse(localStorage.getItem(k) || 'null');
           if (parsed && parsed.empId && !parsed.isSubmitted) {
-            ensureRosterEntry(parsed.empId, parsed.fullName, parsed.department);
+            ensureRosterEntry(parsed.empId, parsed.fullName, parsed.department, 'นอกชีต Name (กำลังสอบ)');
           }
         }
       }
@@ -1861,6 +2032,7 @@ document.addEventListener('DOMContentLoaded', () => {
         empId: person.empId,
         fullName: person.fullName,
         department: person.department,
+        batch: person.batch || 'ไม่ระบุรุ่น',
         status: status,
         score: latestScore,
         maxScore: latestMaxScore,
@@ -1886,13 +2058,29 @@ document.addEventListener('DOMContentLoaded', () => {
     const prevTableScrollLeft = tableContainer ? tableContainer.scrollLeft : 0;
 
     const evaluatedList = buildEvaluatedRosterList();
+    const batchMeta = resolveBatchMetadata(evaluatedList);
+    const activeBatch = syncBatchFilterControl(batchMeta);
 
-    // 3. คำนวณภาพรวม 4 เมตริก
-    const totalCount = evaluatedList.length;
-    const passCount = evaluatedList.filter(e => e.status === 'PASS').length;
-    const failCount = evaluatedList.filter(e => e.status === 'FAIL').length;
-    const liveCount = evaluatedList.filter(e => e.status === 'IN_PROGRESS').length;
-    const pendingCount = evaluatedList.filter(e => e.status === 'PENDING').length;
+    // แสดงแถบสรุปผลรวมทั้งหมด vs แยกตามรุ่น/กลุ่ม
+    renderGroupSummaryCards(evaluatedList, batchMeta, activeBatch);
+
+    // กรองกลุ่ม/รุ่นที่เลือกสำหรับ 4 การ์ดสรุป, Item Analysis และตาราง
+    const cohortList = activeBatch === 'ALL'
+      ? evaluatedList
+      : evaluatedList.filter(e => e.batch === activeBatch);
+
+    if (dashTotalLabel) {
+      dashTotalLabel.textContent = activeBatch === 'ALL'
+        ? 'พนักงานทั้งหมดในระบบ (ทุกกลุ่ม)'
+        : `พนักงานในกลุ่ม: ${activeBatch}`;
+    }
+
+    // 3. คำนวณภาพรวม 4 เมตริกตามกลุ่มที่เลือก (หรือรวมทั้งหมด)
+    const totalCount = cohortList.length;
+    const passCount = cohortList.filter(e => e.status === 'PASS').length;
+    const failCount = cohortList.filter(e => e.status === 'FAIL').length;
+    const liveCount = cohortList.filter(e => e.status === 'IN_PROGRESS').length;
+    const pendingCount = cohortList.filter(e => e.status === 'PENDING').length;
 
     const passPct = totalCount > 0 ? ((passCount / totalCount) * 100).toFixed(1) : '0.0';
     const failPct = totalCount > 0 ? ((failCount / totalCount) * 100).toFixed(1) : '0.0';
@@ -1908,14 +2096,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 4. สรุปความถูกต้องรายข้อแนว Socrative (Item Analysis)
-    renderSocrativeItemAnalysis(evaluatedList);
+    renderSocrativeItemAnalysis(cohortList);
 
     // 5. ตัวกรองและการค้นหา
-    const filteredList = evaluatedList.filter(item => {
+    const filteredList = cohortList.filter(item => {
       const matchSearch = !search ||
         (item.empId && item.empId.toLowerCase().includes(search)) ||
         (item.fullName && item.fullName.toLowerCase().includes(search)) ||
-        (item.department && item.department.toLowerCase().includes(search));
+        (item.department && item.department.toLowerCase().includes(search)) ||
+        (item.batch && item.batch.toLowerCase().includes(search));
 
       const matchFilter = filterStatus === 'ALL' || item.status === filterStatus;
 
@@ -2028,6 +2217,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <th>รหัสพนักงาน</th>
           <th>ชื่อ - นามสกุล</th>
           <th>แผนก</th>
+          <th>รุ่น / กลุ่ม</th>
           <th>สถานะผลสอบ</th>
           <th>คะแนนล่าสุด</th>
           <th>คิดเป็น %</th>
@@ -2042,7 +2232,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (filteredList.length === 0) {
         dashTableBody.innerHTML = `
           <tr>
-            <td colspan="10" class="text-center" style="padding: 2.5rem; color: #64748b;">
+            <td colspan="11" class="text-center" style="padding: 2.5rem; color: #64748b;">
               <i class="fa-solid fa-inbox" style="font-size: 2.2rem; display: block; margin-bottom: 0.6rem; color: #94a3b8;"></i>
               ไม่พบข้อมูลตามเงื่อนไขที่เลือก
             </td>
@@ -2118,6 +2308,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <td><strong>${row.empId}</strong></td>
           <td>${row.fullName}</td>
           <td>${row.department}</td>
+          <td><span class="badge-pill bg-primary-soft text-primary" style="font-size:0.78rem;">${escapeHtml(row.batch || 'ไม่ระบุรุ่น')}</span></td>
           <td>${statusBadge}</td>
           <td>${scoreText}</td>
           <td>${percentText}</td>
@@ -2472,12 +2663,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const filterStatus = dashFilterStatus.value;
 
     const evaluatedList = buildEvaluatedRosterList();
+    const activeBatch = syncBatchFilterControl(resolveBatchMetadata(evaluatedList));
+    const cohortList = activeBatch === 'ALL'
+      ? evaluatedList
+      : evaluatedList.filter(item => item.batch === activeBatch);
 
-    const filtered = evaluatedList.filter(item => {
+    const filtered = cohortList.filter(item => {
       const matchSearch = !search ||
         (item.empId && item.empId.toLowerCase().includes(search)) ||
         (item.fullName && item.fullName.toLowerCase().includes(search)) ||
-        (item.department && item.department.toLowerCase().includes(search));
+        (item.department && item.department.toLowerCase().includes(search)) ||
+        (item.batch && item.batch.toLowerCase().includes(search));
       const matchFilter = filterStatus === 'ALL' || item.status === filterStatus;
       return matchSearch && matchFilter;
     });
@@ -2488,14 +2684,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 1. หัวตารางคอลัมน์แนว Socrative
-    let csv = "\uFEFFลำดับ,รหัสพนักงาน,ชื่อ-นามสกุล,แผนก,สถานะผลสอบ,คะแนนล่าสุด,คะแนนเต็ม,คิดเป็น %,รอบที่ทำ,วัน-เวลาล่าสุด";
+    let csv = "\uFEFFลำดับ,รหัสพนักงาน,ชื่อ-นามสกุล,แผนก,รุ่น/กลุ่ม,สถานะผลสอบ,คะแนนล่าสุด,คะแนนเต็ม,คิดเป็น %,รอบที่ทำ,วัน-เวลาล่าสุด";
     for (let q = 1; q <= 25; q++) {
       csv += `,ข้อ ${q}`;
     }
     csv += "\n";
 
     // 2. แถวโจทย์คำถาม 25 ข้อ (Question Prompts)
-    csv += `"โจทย์คำถาม",,,,,,,,,`;
+    csv += `"โจทย์คำถาม",,,,,,,,,,`;
     for (let qId = 1; qId <= 25; qId++) {
       const qObj = orientationQuizEngine.questions.find(q => q.id === qId);
       const text = qObj ? qObj.question.replace(/"/g, '""') : `ข้อ ${qId}`;
@@ -2504,7 +2700,7 @@ document.addEventListener('DOMContentLoaded', () => {
     csv += "\n";
 
     // 3. แถวเฉลยที่ถูกต้อง 25 ข้อ (Correct Answer Keys)
-    csv += `"เฉลยที่ถูกต้อง",,,,,,,,,`;
+    csv += `"เฉลยที่ถูกต้อง",,,,,,,,,,`;
     for (let qId = 1; qId <= 25; qId++) {
       const qObj = orientationQuizEngine.questions.find(q => q.id === qId);
       const keyStr = qObj ? (qObj.answer ? 'ถูก (True)' : 'ผิด (False)') : '-';
@@ -2518,13 +2714,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const empId = `="${row.empId}"`; // ป้องกัน Excel แปลงเป็น Scientific notation
       const name = (row.fullName || '').replace(/"/g, '""');
       const dept = (row.department || '').replace(/"/g, '""');
+      const batchName = (row.batch || 'ไม่ระบุรุ่น').replace(/"/g, '""');
       const status = row.status === 'PASS' ? 'ผ่าน (PASS)' : (row.status === 'FAIL' ? 'ไม่ผ่าน (FAIL)' : (row.status === 'IN_PROGRESS' ? 'กำลังสอบ (Live)' : 'ยังไม่ทำ (PENDING)'));
       const score = row.score !== null ? row.score : '-';
       const pct = row.percentage !== null ? `${row.percentage}%` : '-';
       const attempt = row.attemptCount > 0 ? `ครั้งที่ ${row.attemptCount}` : '-';
       const timestamp = row.latestTimestamp || '-';
 
-      csv += `"${num}","${empId}","${name}","${dept}","${status}","${score}","25","${pct}","${attempt}","${timestamp}"`;
+      csv += `"${num}","${empId}","${name}","${dept}","${batchName}","${status}","${score}","25","${pct}","${attempt}","${timestamp}"`;
 
       // ใส่ผลลัพธ์รายข้อ 1 - 25 ตามโจทย์หลักสูตร Canonical ID
       const ansMap = {};
@@ -2556,7 +2753,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const takersCount = testTakers.length;
 
     // แถว Class Accuracy %
-    csv += `"% ความถูกต้องรายข้อ (Class Accuracy)",,,,,,,,,`;
+    csv += `"% ความถูกต้องรายข้อ (Class Accuracy)",,,,,,,,,,`;
     for (let q = 1; q <= 25; q++) {
       let correct = 0;
       let answeredCount = 0;
@@ -2578,7 +2775,7 @@ document.addEventListener('DOMContentLoaded', () => {
     csv += "\n";
 
     // แถวจำนวนคนที่ตอบถูก
-    csv += `"จำนวนคนตอบถูกต้อง",,,,,,,,,`;
+    csv += `"จำนวนคนตอบถูกต้อง",,,,,,,,,,`;
     for (let q = 1; q <= 25; q++) {
       let correct = 0;
       let answeredCount = 0;
