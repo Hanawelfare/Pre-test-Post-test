@@ -11,7 +11,7 @@
   <!-- FontAwesome Icons -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   <!-- CSS Styles -->
-  <link rel="stylesheet" href="./orientation-style.css?v=2.7">
+  <link rel="stylesheet" href="./orientation-style.css?v=2.8">
 </head>
 <body>
   <div class="background-decor">
@@ -318,13 +318,24 @@
           </div>
         </div>
 
+        <!-- 📊 สรุปผลรวมทั้งหมด vs แยกตามรุ่น/กลุ่ม (คลิกเพื่อสลับกลุ่มได้ทันที) -->
+        <div id="dash-group-summary-card" class="group-summary-card hidden">
+          <div class="group-summary-header">
+            <h4><i class="fa-solid fa-layer-group text-primary"></i> สรุปผลแยกตามรุ่น / กลุ่ม (คลิกเลือกเพื่อดูรายละเอียด)</h4>
+            <span id="dash-active-batch-badge" class="badge-pill bg-primary-soft text-primary" style="font-size:0.82rem;">กำลังแสดง: ทั้งหมด</span>
+          </div>
+          <div id="dash-group-summary-grid" class="group-summary-grid">
+            <!-- Dynamic All + Per-Batch Summary Cards -->
+          </div>
+        </div>
+
         <!-- 4 Summary Metric Cards -->
         <div class="dashboard-metrics-grid">
           <div class="dash-metric-card total">
             <div class="dash-metric-icon"><i class="fa-solid fa-users"></i></div>
             <div class="dash-metric-info">
               <strong id="dash-total-emp">0 คน</strong>
-              <span>พนักงานทั้งหมดในระบบ</span>
+              <span id="dash-total-label">พนักงานทั้งหมดในกลุ่มที่เลือก</span>
             </div>
           </div>
 
@@ -389,6 +400,10 @@
             <button type="button" id="btn-quick-sync-live" class="btn btn-outline btn-sm" title="ดึงข้อมูลสดล่าสุดจาก Google Sheet ทันทีโดยไม่ต้องรอ" style="font-weight:600; color:#0284c7; border-color:#bae6fd; background:#f0f9ff;">
               <i class="fa-solid fa-arrows-rotate"></i> รีเฟรชทันที
             </button>
+
+            <select id="dash-filter-batch" title="เลือกรุ่น/กลุ่มพนักงานที่ต้องการดูผล (รวมทั้งหมด หรือ แยกตามรุ่น)">
+              <option value="ALL">📅 รวมทุกรุ่น / ทุกกลุ่ม (ทั้งหมด)</option>
+            </select>
 
             <select id="dash-filter-status">
               <option value="ALL">สถานะทั้งหมด (ทุกสถานะ)</option>
@@ -558,7 +573,7 @@
   </div>
 
   <!-- Scripts -->
-  <script src="./orientation-quiz.js?v=2.7"></script>
-  <script src="./orientation-app.js?v=2.7"></script>
+  <script src="./orientation-quiz.js?v=2.8"></script>
+  <script src="./orientation-app.js?v=2.8"></script>
 </body>
 </html>
