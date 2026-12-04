@@ -98,7 +98,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const dashFailCount = document.getElementById('dash-fail-count');
   const dashPendingCount = document.getElementById('dash-pending-count');
   const dashGroupSummaryCard = document.getElementById('dash-group-summary-card');
-  const dashGroupSummaryGrid = document.getElementById('dash-group-summary-grid');
+  const dashBatchTabs = document.getElementById('dash-batch-tabs');
+  const dashGroupSummaryTableWrap = document.getElementById('dash-group-summary-table-wrap');
+  const dashGroupSummaryTbody = document.getElementById('dash-group-summary-tbody');
+  const btnToggleGroupTable = document.getElementById('btn-toggle-group-table');
   const dashActiveBatchBadge = document.getElementById('dash-active-batch-badge');
   const dashSearchInput = document.getElementById('dash-search-input');
   const dashFilterBatch = document.getElementById('dash-filter-batch');
@@ -576,6 +579,14 @@ document.addEventListener('DOMContentLoaded', () => {
         selectedBatchFilter = dashFilterBatch.value || 'ALL';
         hasUserSelectedBatch = true;
         renderDashboard();
+      });
+    }
+    if (btnToggleGroupTable && dashGroupSummaryTableWrap) {
+      btnToggleGroupTable.addEventListener('click', () => {
+        const isHidden = dashGroupSummaryTableWrap.classList.toggle('hidden');
+        btnToggleGroupTable.innerHTML = isHidden
+          ? `<i class="fa-solid fa-table"></i> แสดงตารางสรุปกลุ่ม`
+          : `<i class="fa-solid fa-table"></i> ซ่อนตารางสรุปกลุ่ม`;
       });
     }
     dashFilterStatus.addEventListener('change', renderDashboard);
@@ -1764,10 +1775,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderGroupSummaryCards(evaluatedList, batchMeta, activeBatch) {
-    if (!dashGroupSummaryCard || !dashGroupSummaryGrid) return;
+    if (!dashGroupSummaryCard || (!dashBatchTabs && !dashGroupSummaryTbody)) return;
     const { batches, latestBatch } = batchMeta;
 
-    // แสดงการ์ดสรุปแยกกลุ่มเมื่อมีข้อมูลในระบบ
     if (evaluatedList.length === 0) {
       dashGroupSummaryCard.classList.add('hidden');
       return;
@@ -1780,6 +1790,13 @@ document.addEventListener('DOMContentLoaded', () => {
         : `กำลังแสดง: รุ่น ${activeBatch}${activeBatch === latestBatch ? ' (กลุ่มล่าสุด)' : ''}`;
     }
 
+    const selectGroup = (key) => {
+      selectedBatchFilter = key;
+      hasUserSelectedBatch = true;
+      if (dashFilterBatch) dashFilterBatch.value = key;
+      renderDashboard();
+    };
+
     const buildStatsForGroup = (list) => {
       const total = list.length;
       const pass = list.filter(e => e.status === 'PASS').length;
@@ -1790,51 +1807,82 @@ document.addEventListener('DOMContentLoaded', () => {
       return { total, pass, fail, live, pending, passPct };
     };
 
-    dashGroupSummaryGrid.innerHTML = '';
-
-    const createGroupCard = (key, titleHtml, list) => {
-      const st = buildStatsForGroup(list);
-      const card = document.createElement('button');
-      card.type = 'button';
-      card.className = `group-chip-card${activeBatch === key ? ' active' : ''}`;
-      card.innerHTML = `
-        <div class="group-chip-title">
-          <span>${titleHtml}</span>
-          <span style="color:#0369a1; font-size:0.82rem;">${st.total} คน</span>
-        </div>
-        <div class="group-chip-stats">
-          <span class="group-stat-pill pass">✓ ผ่าน ${st.pass} (${st.passPct}%)</span>
-          ${st.fail > 0 ? `<span class="group-stat-pill fail">✗ ไม่ผ่าน ${st.fail}</span>` : ''}
-          ${st.live > 0 ? `<span class="group-stat-pill live">● กำลังทำ ${st.live}</span>` : ''}
-          ${st.pending > 0 ? `<span class="group-stat-pill pending">รอสอบ ${st.pending}</span>` : ''}
-        </div>
-      `;
-      card.addEventListener('click', () => {
-        selectedBatchFilter = key;
-        hasUserSelectedBatch = true;
-        if (dashFilterBatch) dashFilterBatch.value = key;
-        renderDashboard();
-      });
-      dashGroupSummaryGrid.appendChild(card);
-    };
-
-    // 1. การ์ด "รวมทั้งหมด"
-    createGroupCard('ALL', `<i class="fa-solid fa-globe text-primary"></i> รวมทั้งหมด`, evaluatedList);
-
-    // 2. การ์ดแยกแต่ละกลุ่ม/รุ่น (แสดงกลุ่มล่าสุดขึ้นก่อนเพื่อให้เห็นทันที)
+    // จัดลำดับกลุ่ม: ให้กลุ่มล่าสุดขึ้นก่อน
     const displayBatches = [...batches];
     if (latestBatch !== 'ALL' && displayBatches.includes(latestBatch)) {
       displayBatches.sort((a, b) => (a === latestBatch ? -1 : b === latestBatch ? 1 : 0));
     }
 
-    displayBatches.forEach(batchName => {
-      const groupRows = evaluatedList.filter(e => e.batch === batchName);
-      const isLatest = (batchName === latestBatch && latestBatch !== 'ALL');
-      const labelHtml = isLatest
-        ? `<i class="fa-solid fa-star" style="color:#f59e0b;"></i> ${escapeHtml(batchName)} <small style="color:#0284c7; font-weight:700;">(ล่าสุด)</small>`
-        : `<i class="fa-solid fa-users-rectangle" style="color:#64748b;"></i> ${escapeHtml(batchName)}`;
-      createGroupCard(batchName, labelHtml, groupRows);
-    });
+    const groupEntries = [
+      {
+        key: 'ALL',
+        labelHtml: `<i class="fa-solid fa-globe"></i> รวมทั้งหมด (ทุกกลุ่ม)`,
+        tabText: `🌐 รวมทั้งหมด`,
+        rows: evaluatedList
+      },
+      ...displayBatches.map(batchName => {
+        const isLatest = (batchName === latestBatch && latestBatch !== 'ALL');
+        return {
+          key: batchName,
+          labelHtml: isLatest
+            ? `<i class="fa-solid fa-star" style="color:#f59e0b;"></i> <strong>${escapeHtml(batchName)}</strong> <span class="badge-pill bg-primary-soft text-primary" style="font-size:0.72rem; margin-left:4px;">กลุ่มล่าสุด</span>`
+            : `<i class="fa-solid fa-users-rectangle" style="color:#64748b;"></i> <strong>${escapeHtml(batchName)}</strong>`,
+          tabText: isLatest ? `⭐ ${batchName} (ล่าสุด)` : `${batchName}`,
+          rows: evaluatedList.filter(e => e.batch === batchName)
+        };
+      })
+    ];
+
+    // 1. แท็บปุ่มเลือกกลุ่มด้านบน (สั้น กระชับ อ่านง่าย)
+    if (dashBatchTabs) {
+      dashBatchTabs.innerHTML = '';
+      groupEntries.forEach(entry => {
+        const isActive = activeBatch === entry.key;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `batch-pill-tab${isActive ? ' active' : ''}`;
+        btn.innerHTML = `<span>${escapeHtml(entry.tabText)}</span> <span class="batch-pill-count">${entry.rows.length}</span>`;
+        btn.addEventListener('click', () => selectGroup(entry.key));
+        dashBatchTabs.appendChild(btn);
+      });
+    }
+
+    // 2. ตารางสรุปแยกตามกลุ่ม (ดูตัวเลขเปรียบเทียบชัดเจน)
+    if (dashGroupSummaryTbody) {
+      dashGroupSummaryTbody.innerHTML = '';
+      groupEntries.forEach(entry => {
+        const st = buildStatsForGroup(entry.rows);
+        const isActive = activeBatch === entry.key;
+        const tr = document.createElement('tr');
+        tr.className = `group-summary-row${isActive ? ' active' : ''}`;
+
+        const waitParts = [];
+        if (st.live > 0) waitParts.push(`<span style="color:#0284c7; font-weight:700;">กำลังทำ ${st.live}</span>`);
+        if (st.pending > 0) waitParts.push(`<span style="color:#b45309;">รอสอบ ${st.pending}</span>`);
+        const waitHtml = waitParts.length > 0 ? waitParts.join(' • ') : '<span class="text-muted">-</span>';
+
+        const actionHtml = isActive
+          ? `<span class="badge-pill bg-success" style="font-size:0.78rem;"><i class="fa-solid fa-check"></i> กำลังดูอยู่</span>`
+          : `<span class="badge-pill bg-neutral" style="font-size:0.78rem; color:#0369a1;">คลิกเพื่อดู</span>`;
+
+        tr.innerHTML = `
+          <td>${entry.labelHtml}</td>
+          <td style="text-align:center;"><strong>${st.total}</strong> คน</td>
+          <td style="text-align:center;"><strong style="color:#059669;">${st.pass}</strong> คน</td>
+          <td style="text-align:center;">${st.fail > 0 ? `<strong style="color:#dc2626;">${st.fail}</strong> คน` : '<span class="text-muted">0</span>'}</td>
+          <td style="text-align:center;">${waitHtml}</td>
+          <td style="text-align:center;">
+            <div class="group-progress-wrap">
+              <div class="group-progress-track"><div class="group-progress-fill" style="width:${st.passPct}%;"></div></div>
+              <strong style="color:#0369a1; min-width:36px; text-align:right;">${st.passPct}%</strong>
+            </div>
+          </td>
+          <td style="text-align:center;">${actionHtml}</td>
+        `;
+        tr.addEventListener('click', () => selectGroup(entry.key));
+        dashGroupSummaryTbody.appendChild(tr);
+      });
+    }
   }
 
   function buildEvaluatedRosterList() {
